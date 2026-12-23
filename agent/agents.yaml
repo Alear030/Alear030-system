@@ -1,0 +1,29 @@
+# 身份配置：每个身份是谁、用哪个模型档位、能碰哪些工具类别
+#
+# agent_tool_autho 里没写的类别一律当作关闭。目前用到的类别：
+#   basic_tool        引擎自带、任何身份都该有的工具（report_issue：向维护者报告问题，只进 trace）
+#   demo_tool         引擎自带的示例工具（当前时间、日期差），只用来验证循环，不给真实使用者
+#   mcp_tool          运行时从外部 MCP 服务接进来的工具（mcp_client/mcp.json）
+#   browser_tool      交给这场对话的浏览器执行的工具（浏览器声明，见 docs/BROWSER_TOOLS.md）
+#   command_tool / file_write_tool / subagent_tool
+#                     命令行、文件写入、子代理。引擎里现在没有这几类工具；
+#                     写在这里是把「面向网页用户的身份不开」落成看得见的配置
+
+agents:
+  # 面向网页用户的身份
+  - agent_id: 001
+    agent_name: web
+    # 允许网页出口用这个身份开对话；没标 true 的身份网页开不了
+    agent_web: true
+    agent_level: medium_level
+    # 一轮里最多走几回工具；不写就用 config.MAX_TOOLCALLS
+    max_toolcalls: 12
+    agent_tool_autho:
+      basic_tool: true
+      demo_tool: false
+      mcp_tool: true
+      browser_tool: true
+      command_tool: false
+      file_write_tool: false
+      subagent_tool: false
+    agent_desc: "身份:网页助手 负责 在业务系统网页里和使用者对话"

@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+data/
+*.egg-info/
+.pytest_cache/
+
+# 本机接哪些 MCP 服务（含本机路径）；模板是 mcp_client/mcp.json.example
+mcp_client/mcp.json
+
+# 本机工具配置
+.claude/

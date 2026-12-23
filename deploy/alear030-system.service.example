@@ -1,0 +1,21 @@
+[Unit]
+Description=Alear030-system
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/srv/agent/engine
+ExecStart=/srv/agent/venv/bin/python /srv/agent/engine/main.py
+Restart=on-failure
+RestartSec=3
+MemoryMax=700M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/agent/data
+
+[Install]
+WantedBy=multi-user.target

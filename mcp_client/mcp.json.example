@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "local-example": {
+      "command": "python",
+      "args": ["path/to/your_server.py"],
+      "enabled": false
+    },
+    "biz-example": {
+      "url": "https://biz.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BIZ_MCP_TOKEN}"
+      },
+      "timeout": 30,
+      "enabled": false
+    }
+  }
+}
