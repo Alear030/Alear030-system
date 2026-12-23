@@ -237,7 +237,8 @@ function clearView(){
 function renderHistory(messages){
   messages.forEach((rec, i) => {
     const m = rec.message, key = `history_${i}`;
-    if (m.role === 'user') addUser(m.content);
+    // 带图的消息是内容块数组：显示文字，图记成「[图 N 张]」
+    if (m.role === 'user') addUser(Array.isArray(m.content) ? m.content.filter(p => p.type === 'text').map(p => p.text).join('') + ` [图 ${m.content.filter(p => p.type === 'image_url').length} 张]` : m.content);
     else if (m.role === 'assistant'){
       if (m.reasoning_content) addThinking(key, m.reasoning_content, false);
       if (m.content) addContent(key, m.content);

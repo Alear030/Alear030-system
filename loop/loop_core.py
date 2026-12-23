@@ -8,6 +8,9 @@ import traceback
 from time import perf_counter
 
 from tool import ToolCallResult,tool_call_event
+from session.budget import StopReason
+from session.compaction import compact_session,estimate_messages_tokens
+from session.session_image import resolve_images,user_content
 from config import TURN_SOFT_SECONDS,TRACE_RETURN_MAX_CHARS,ENGINE_VERSION
 
 logger = logging.getLogger('alear030_system.loop')
@@ -16,6 +19,14 @@ logger = logging.getLogger('alear030_system.loop')
 # 模型接口调用失败（网络、限流、余额不足等），由 run_loop 统一兜底，不炸穿上层
 class LoopAPIError(Exception):
     pass
+
+
+# 会话级预算超限（调用次数 / token 上限），由 run_loop 收口成显式 StopReason
+class _BudgetExceeded(Exception):
+    def __init__(self,reason:str,message:str):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
 
 
 # usage 可能是 SDK 的 pydantic 对象，也可能是 dict（各家渠道不一样），统一成能写进 json 的 dict
@@ -49,7 +60,8 @@ class Loop:
     async def _chat(self,session,messages:list,with_tools:bool,stream_key:str)->dict:
         agent = session.agent
 
-        params = {'model':agent.model_name,'messages':messages,'stream':True,'stream_options':{'include_usage':True}}
+        # 消息里的图片只是引用，发出去之前才换成图片本体
+        params = {'model':agent.model_name,'messages':resolve_images(messages,session.image_dir),'stream':True,'stream_options':{'include_usage':True}}
         params.update(agent.model_params)
         if agent.model_session_header:
             params['extra_headers'] = {agent.model_session_header:session.session_id}
@@ -148,6 +160,7 @@ class Loop:
             raise LoopAPIError(error_text) from ee
 
         usage = _usage_dict(assistant_usage)
+        session.budget.record_model_call(usage)
         # 不带工具的那次调用拿不到工具；真有渠道硬塞了 tool_calls 也不认，否则历史里会留下没有结果的调用
         if not with_tools:
             assistant_tool_calls = []
@@ -191,15 +204,19 @@ class Loop:
     # 带 message_content 时是本轮的首次调用：用户消息先只拼进这次请求，模型成功回复后才和回复一起进对话。
     # 这样模型接口失败时对话里不会留下一条没人回答的用户消息，也就不需要事后把它弹掉
     # budget_note 只拼进这次请求、不写进对话：模型每次只看到最新一行用量，历史和落盘保持工具的原样返回
-    async def _sent_message_api(self,session,stream_key:str,message_content:str|None=None,source:str='user',budget_note:str|None=None)->dict:
+    async def _sent_message_api(self,session,stream_key:str,message_content:str|None=None,source:str='user',budget_note:str|None=None,images:list[str]|None=None)->dict:
         messages = session.message_list
         user_message = None
         if message_content:
-            user_message = {'role':'user','content':message_content}
+            user_message = {'role':'user','content':user_content(message_content,images or [])}
             messages = messages+[user_message]
         elif budget_note and messages and messages[-1].get('role') == 'tool':
             last = messages[-1]
             messages = messages[:-1]+[{**last,'content':(last.get('content') or '')+budget_note}]
+
+        budget_hit = session.budget.check_before_model(estimated_input_tokens=estimate_messages_tokens(messages))
+        if budget_hit:
+            raise _BudgetExceeded(*budget_hit)
 
         agent_rq = await self._chat(session,messages=messages,with_tools=True,stream_key=stream_key)
 
@@ -217,6 +234,7 @@ class Loop:
 
 
     def _trace_tool_call(self,session,tool_call:dict,tcr:ToolCallResult,duration_ms:float|None):
+        session.budget.record_tool_call()
         stats = session.turn_stats
         if stats is not None:
             stats['tool_calls'] += 1
@@ -238,11 +256,17 @@ class Loop:
                 'tool_call_state':tcr.tool_call_state,
                 'tool_call_error':tcr.tool_call_error or None,
                 'tool_call_return':returned,
+                **({'tool_call_images':tcr.tool_call_result['images']} if tcr.tool_call_result.get('images') else {}),
                 # duration_ms 是 match_tool 整段，tool_func_ms 是工具本体；相减即引擎开销
                 'duration_ms':duration_ms,
                 'tool_func_ms':tcr.tool_call_duration_ms,
             }
         )
+
+
+    # 本轮主动执行耗时（秒）：扣除等待用户回答交互工具的时间，避免人读题思考拖超软上限
+    def _active_elapsed(self,stats:dict)->float:
+        return max(0.0,perf_counter()-stats['t0']-stats.get('user_wait_s',0.0))
 
 
     # 这一回的用量行，发请求时附在最后一条工具结果末尾。
@@ -252,7 +276,7 @@ class Loop:
         note = f'本轮已用工具 {tool_round}/{session.agent.max_toolcalls} 回'
         stats = session.turn_stats
         if stats is not None:
-            note += f'，已用时 {round(perf_counter()-stats["t0"])}/{TURN_SOFT_SECONDS} 秒'
+            note += f'，已用时 {round(self._active_elapsed(stats))}/{TURN_SOFT_SECONDS} 秒'
         lines = [f'[{note}]']
         # 之前超时的浏览器调用，结果后来送到了：一并告诉模型，取走即清
         late,session.late_client_results = session.late_client_results,[]
@@ -292,7 +316,9 @@ class Loop:
             batch.clear()
 
         for tool_call in tool_calls:
-            if ((tool_call.get('function') or {}).get('name') or '') in client:
+            name = (tool_call.get('function') or {}).get('name') or ''
+            entry = self.tool.tool_list.get(name)
+            if name in client or (entry and entry.get('tool_autho') == 'interaction_tool'):
                 await flush()
                 results.append(await run_one(tool_call))
             else:
@@ -319,17 +345,27 @@ class Loop:
     # 然后不带 tools 再调一次——模型不是被劝住的，是这次请求里根本没有工具可调，只能用文字收尾。
     # Alear030 的做法是弹掉那条 assistant 消息、再插一条 role=user 的系统提示；
     # 这里改成回执，是为了不改写已经发生的历史，也不让程序的话冒充用户的话
-    async def _force_final_reply(self,session,pending_tool_calls:list,reason:str='tool_limit')->str:
+    async def _force_final_reply(self,session,pending_tool_calls:list,reason:str=StopReason.TOOL_LIMIT.value)->str:
         agent = session.agent
-        if reason == 'time_limit':
+        if reason == StopReason.TIME_LIMIT.value:
             notice = f'本轮已用时超过 {TURN_SOFT_SECONDS} 秒，这次调用没有执行。请根据已经拿到的信息直接回复；没做完的告诉用户下一步可以怎么继续。'
-            self._refuse_tool_calls(session,pending_tool_calls,'turn_time_exhausted',notice)
+            if pending_tool_calls:
+                self._refuse_tool_calls(session,pending_tool_calls,'turn_time_exhausted',notice)
+        elif reason == StopReason.MAX_TOOL_CALLS.value:
+            notice = f'本场对话已达到工具调用预算上限，这次调用没有执行。请根据已经拿到的信息直接回复。'
+            if pending_tool_calls:
+                self._refuse_tool_calls(session,pending_tool_calls,'session_tool_budget_exhausted',notice)
         else:
             notice = f'本轮工具调用次数已到上限（{agent.max_toolcalls} 次），这次调用没有执行。请根据已经拿到的信息直接回复。'
-            self._refuse_tool_calls(session,pending_tool_calls,'tool_budget_exhausted',notice)
+            if pending_tool_calls:
+                self._refuse_tool_calls(session,pending_tool_calls,'tool_budget_exhausted',notice)
             session.emit('SystemError',{'code':'tool_limit_reached','message':'已达到工具调用次数上限'})
         if session.turn_stats is not None:
             session.turn_stats['end_reason'] = reason
+
+        budget_hit = session.budget.check_before_model(estimated_input_tokens=estimate_messages_tokens(session.message_list))
+        if budget_hit:
+            raise _BudgetExceeded(*budget_hit)
 
         final_rq = await self._chat(session,messages=session.message_list,with_tools=False,stream_key=session.next_stream_key())
         session.message_insert(final_rq,source=agent.agent_name)
@@ -352,20 +388,37 @@ class Loop:
 
 
     # 一轮的 ReAct 主体：发首条消息，有工具调用就执行再问，直到模型不再要工具或到上限
-    async def run_turn(self,session,message:str,source:str='user')->str:
+    async def run_turn(self,session,message:str,source:str='user',images:list[str]|None=None)->str:
         agent = session.agent
-        session.trace.trace_record(trace_type='input',source=source,loop_round=session.round,trace_detail={'input_message':message})
+        detail = {'input_message':message}
+        if images:
+            detail['input_images'] = images
+        session.trace.trace_record(trace_type='input',source=source,loop_round=session.round,trace_detail=detail)
 
-        agent_rq = await self._sent_message_api(session,stream_key=session.next_stream_key(),message_content=message,source=source)
+        # 上下文超阈值时先做一次无记忆依赖的摘要压缩，再发本轮请求
+        await compact_session(session,hooks=self.hooks)
+
+        agent_rq = await self._sent_message_api(session,stream_key=session.next_stream_key(),message_content=message,source=source,images=images)
         tool_round = 0
 
         while agent_rq.get('tool_calls'):
+            # 会话级工具调用预算检查
+            tool_budget_hit = session.budget.check_before_tool(len(agent_rq['tool_calls']))
+            if tool_budget_hit:
+                reason,msg = tool_budget_hit
+                self._refuse_tool_calls(session,agent_rq['tool_calls'],'session_tool_budget_exhausted',msg)
+                session.emit('SystemError',{'code':reason,'message':msg})
+                if session.budget.check_before_model(estimated_input_tokens=estimate_messages_tokens(session.message_list)) is None:
+                    return await self._force_final_reply(session,[],reason=reason)
+                if session.turn_stats is not None:
+                    session.turn_stats['end_reason'] = reason
+                return ''
             # 模型还想要工具，但次数已经用完：强制收尾
             if tool_round >= agent.max_toolcalls:
                 return await self._force_final_reply(session,agent_rq['tool_calls'])
             # 时间软上限：一轮拖太久，用户等不起。到点不再执行新的工具，让模型用已有信息收尾
-            if session.turn_stats is not None and perf_counter()-session.turn_stats['t0'] > TURN_SOFT_SECONDS:
-                return await self._force_final_reply(session,agent_rq['tool_calls'],reason='time_limit')
+            if session.turn_stats is not None and self._active_elapsed(session.turn_stats) > TURN_SOFT_SECONDS:
+                return await self._force_final_reply(session,agent_rq['tool_calls'],reason=StopReason.TIME_LIMIT.value)
 
             tool_round += 1
             await self._tool_calls_api(session,agent_rq['tool_calls'])
@@ -377,7 +430,8 @@ class Loop:
 
     # 顶层入口：一条外部输入的完整一轮。钩子边界和错误边界都收在这里。
     # source 记谁把消息送进来的，与 trace 的 source 同一套词汇
-    async def run_loop(self,session,message:str,source:str='user')->str:
+    # images：这条消息附带的图片引用（web 层已存好文件），没有就是 None
+    async def run_loop(self,session,message:str,source:str='user',images:list[str]|None=None)->str:
         if not message:
             return ''
 
@@ -387,9 +441,11 @@ class Loop:
         session.late_client_results = []
         result = ''
         session.turn_stats = {'t0':perf_counter(),'first_token_ms':None,'first_content_ms':None,'model_calls':0,
-                              'tool_calls':0,'tool_errors':0,'tools':[],'end_reason':'normal'}
+                              'tool_calls':0,'tool_errors':0,'tools':[],'end_reason':StopReason.NORMAL.value,'user_wait_s':0.0}
         # 这一轮从哪个页面、什么设备、哪个前端版本发来的，以及引擎和提示词版本：排查和评估时对得上号
-        prompt = next((m.get('content') or '' for m in session.message_list if m.get('role') == 'system'),'')
+        # 读原始 records[0]，这样压缩合并摘要后 prompt_hash 不会跟着变
+        base_messages = [r['message'] for r in session.records] if session.records else session.message_list
+        prompt = next((m.get('content') or '' for m in base_messages if m.get('role') == 'system'),'')
         session.trace.trace_record(trace_type='turn_context',source='system',loop_round=loop_round,trace_detail={
             'client':session.turn_client or {},
             'engine_version':ENGINE_VERSION,
@@ -407,25 +463,30 @@ class Loop:
             if self.hooks:
                 await self.hooks.trigger(hook_point='before_loop',session=session,source=source,message=message)
 
-            result = await self.run_turn(session,message=message,source=source)
+            result = await self.run_turn(session,message=message,source=source,images=images)
+
+        except _BudgetExceeded as ee:
+            result = ''
+            session.turn_stats['end_reason'] = ee.reason
+            session.emit('SystemError',{'code':ee.reason,'message':ee.message})
 
         except asyncio.CancelledError:
             # 用户点了停止（POST /cancel）：这一轮到此为止。已经写进对话的照留，
             # 没写回结果的工具调用下一轮开头会被补上「被中断」的回执
             result = ''
-            session.turn_stats['end_reason'] = 'cancelled'
+            session.turn_stats['end_reason'] = StopReason.CANCELLED.value
             session.emit('SystemError',{'code':'cancelled','message':'已停止'})
 
         except LoopAPIError as ee:
             result = f'[系统错误] 模型调用失败，本轮未完成：{ee}'
-            session.turn_stats['end_reason'] = 'model_error'
+            session.turn_stats['end_reason'] = StopReason.MODEL_ERROR.value
             session.emit('SystemError',{'code':'model_api_error','message':result})
 
         except Exception as ee:
             # 工具异常已被 match_tool 收口、模型接口异常已在上面处理，能走到这里的是引擎自己的故障（比如落盘失败）。
             # 同样不能炸穿：这场对话报错收场，进程里其他对话不受影响
             result = f'[系统错误] 引擎内部出错，本轮未完成：{type(ee).__name__}: {ee}'
-            session.turn_stats['end_reason'] = 'internal_error'
+            session.turn_stats['end_reason'] = StopReason.INTERNAL_ERROR.value
             logger.exception('loop_error session=%s',session.session_id)
             session.trace.trace_record(
                 trace_type='loop_error',source='system',loop_round=loop_round,
@@ -437,8 +498,11 @@ class Loop:
             stats = session.turn_stats
             session.turn_stats = None
             session.turn_client = None
+            session.last_stop_reason = stats['end_reason']
+            usage_snapshot = session.budget.snapshot()
             session.trace.trace_record(trace_type='turn_summary',source='system',loop_round=loop_round,trace_detail={
                 'total_ms':round((perf_counter()-stats['t0'])*1000),
+                'user_wait_ms':round(stats.get('user_wait_s',0.0)*1000),
                 'first_token_ms':stats['first_token_ms'],
                 'first_content_ms':stats['first_content_ms'],
                 'model_calls':stats['model_calls'],
@@ -446,6 +510,8 @@ class Loop:
                 'tool_errors':stats['tool_errors'],
                 'tools':stats['tools'],
                 'end_reason':stats['end_reason'],
+                'stop_reason':stats['end_reason'],
+                'usage':usage_snapshot,
                 'answer':(result or '')[:2000],
             })
             if self.hooks:
@@ -453,6 +519,6 @@ class Loop:
             session.close_round()
             # 先放开再发 LoopEnd：显示端收到 LoopEnd 立刻发下一条消息时，不会撞上「还在跑」
             session.busy = False
-            session.emit('LoopEnd',loop_round=loop_round)
+            session.emit('LoopEnd',{'stop_reason':stats['end_reason'],'usage':usage_snapshot},loop_round=loop_round)
 
         return result

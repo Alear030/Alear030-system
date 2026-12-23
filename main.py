@@ -50,6 +50,16 @@ def build_system(agents:Agents|None=None,tool:Tool|None=None,prompt:Prompt|None=
     for agent in agents.agents.values():
         agent.system_prompt = prompt.build_prompt(agent)
 
+    # 按身份把声明式权限策略挂到 pre_toolUse（不进 Loop）；同一个 hooks 实例只注册一次
+    if not any(getattr(h.func,'_is_policy_dispatch',False) for h in hooks._hooks.get('pre_toolUse',[])):
+        @hooks.register(hook_point='pre_toolUse',order=-100)
+        async def _agent_policy_dispatch(session=None,agent=None,tool_name:str='',tool_args:dict|None=None,runtime=None,**kwargs):
+            engine = getattr(agent,'policy_engine',None)
+            if engine is None:
+                return None
+            return await engine.check(session=session,agent=agent,tool_name=tool_name,tool_args=tool_args,runtime=runtime)
+        _agent_policy_dispatch._is_policy_dispatch = True
+
     sessions = Sessions(agents=agents,session_dir=session_dir or SESSION_DETAIL_PATH,trace_dir=trace_dir or TRACE_LOG_FILE_PATH,hooks=hooks)
     loop = Loop(tool=tool,hooks=hooks)
     # MCP 只是在这里登记；真正连接要等事件循环起来，在网页出口的 lifespan 里 start()

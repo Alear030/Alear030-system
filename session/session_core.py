@@ -11,6 +11,7 @@ from pathlib import Path
 from config import SESSION_IDLE_SECONDS
 from eval import Trace
 
+from .budget import BudgetScope,SessionBudget,StopReason
 from .channel_core import EventChannel
 from .client_tools import ClientTools
 
@@ -42,6 +43,8 @@ class Session:
         # 调外部服务时原样转给声明了 scope_aware 的服务，没声明的服务和引擎自己没声明 scope_ok 的工具对它不可见
         self.scope = scope
         self.session_path = session_path
+        # 用户消息附带的图片存在这里（见 session_image.py），和对话文件、trace 同一个数据目录下
+        self.image_dir = session_path.parent.with_name('session_image')/session_id
         self.trace = trace
         self.channel = EventChannel()
         # 浏览器声明的、交给它执行的工具（见 client_tools.py）
@@ -63,6 +66,12 @@ class Session:
         # 浏览器在超时之后才送到的结果：模型当时收到的是超时回执，下一次请求时补告诉它，
         # 免得它以为没执行、又做一遍（见 loop._budget_note）
         self.late_client_results:list[str] = []
+        # 会话级 token / 调用预算和最近一次停止原因
+        self.budget = SessionBudget(getattr(agent,'budget_config',None))
+        self.last_stop_reason:str = StopReason.NORMAL.value
+        # 上下文压缩状态：records 里永远留全量历史，message_list 只放合并摘要后的系统提示和近期原文
+        self.compaction_summary:str = ''
+        self.compacted_before:int = 1
         self.last_active:float = time.monotonic()
 
 
@@ -102,8 +111,35 @@ class Session:
         return f'{self.agent.agent_name}_{self.round}_{self.stream_id}'
 
 
+    def _rebuild_message_list(self):
+        if not self.records:
+            self.message_list = []
+            return
+        if self.compaction_summary and self.compacted_before > 1:
+            base_system = (self.records[0]['message'].get('content') or '')
+            merged = {'role':'system','content':f'{base_system}\n\n# 较早对话摘要\n\n{self.compaction_summary}'}
+            self.message_list = [merged,*[r['message'] for r in self.records[self.compacted_before:]]]
+        else:
+            self.message_list = [r['message'] for r in self.records]
+
+
+    # 应用一次上下文压缩：追加一条 compaction 记录，不改写之前的历史；重拼 message_list
+    def apply_compaction(self,summary:str,kept_from_record:int):
+        self.compaction_summary = summary
+        self.compacted_before = max(1,min(kept_from_record,len(self.records)))
+        self._rebuild_message_list()
+        record = {'record':'compaction','time':_now(),'kept_from_record':self.compacted_before,'summary':summary}
+        with open(self.session_path,'a',encoding='utf-8') as session_file:
+            session_file.write(json.dumps(record,ensure_ascii=False)+'\n')
+        self.last_active = time.monotonic()
+
+
     # 结束一轮：轮次递增和流计数归零必须同进同出，stream_key 的唯一性靠的是中段变了
     def close_round(self):
+        if self.budget.totals['model_calls'] > 0 or self.budget.totals['tool_calls'] > 0:
+            record = {'record':'budget','round':self.round,'time':_now(),'totals':self.budget.snapshot()}
+            with open(self.session_path,'a',encoding='utf-8') as session_file:
+                session_file.write(json.dumps(record,ensure_ascii=False)+'\n')
         self.round += 1
         self.stream_id = 0
         self.last_active = time.monotonic()
@@ -176,6 +212,8 @@ class Sessions:
         header = None
         records = []
         client_tools = None
+        budget_totals = None
+        compaction_record = None
         for line in session_path.read_text(encoding='utf-8').splitlines():
             # 进程被杀时最后一行可能只写了一半，读不出来的行跳过
             try:
@@ -188,6 +226,10 @@ class Sessions:
                 records.append(record)
             elif record.get('record') == 'client_tools':
                 client_tools = {t['name']:t for t in record.get('tools') or []}
+            elif record.get('record') == 'budget':
+                budget_totals = record.get('totals')
+            elif record.get('record') == 'compaction':
+                compaction_record = record
 
         if not header or not records:
             return None
@@ -201,7 +243,14 @@ class Sessions:
         session.records = records
         if client_tools:
             session.client_tools.declare(client_tools)
-        session.message_list = [record['message'] for record in records]
+        if budget_totals:
+            session.budget.load_totals(budget_totals)
+            if session.budget.config and session.budget.config.scope == BudgetScope.FORWARD_LOOKING.value:
+                session.budget.mark_forward_baseline()
+        if compaction_record and compaction_record.get('summary'):
+            session.compaction_summary = compaction_record['summary']
+            session.compacted_before = max(1,min(int(compaction_record.get('kept_from_record') or 1),len(records)))
+        session._rebuild_message_list()
         session.round = max(record.get('round',0) for record in records)+1
         session.trace.trace_record(trace_type='session_restore',source='system',loop_round=session.round,trace_detail={'message_count':len(records)})
         return session

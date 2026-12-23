@@ -1,10 +1,14 @@
 """把一批 trace（jsonl，一场对话一个文件）汇总成 markdown，排查和做评估用。
 
-    python deploy/trace_report.py data/server-traces [-o 报告.md] [--since 20261208]
+    python deploy/trace_report.py data/server-traces [-o 报告.md] [--since 20261208] [--questions 题库.json] [--only real|regression]
 
 每场对话列出：每轮的问题、耗时、首字、模型/工具调用次数、token（输入/输出/其中缓存命中）、工具序列、结束原因、错误；
 最后给全局统计：总耗时、首字和每轮 token 的 P50/P95，各工具调用次数与失败率，反馈分布，模型用 report_issue 报的问题。
 旧 trace 没有 turn_summary 时，按 input 到下一条 input 的时间差估算总耗时（标「估」）。
+
+每场对话分「回归」「真实」两类：网页每轮带来的 client.tag 是 regression 的算回归（12-22 起回归脚本会写）；
+更早的 trace 没有标记，给了 --questions（小P 仓库的 ask/regression/questions.json）时，
+第一问和某道回归题一字不差的也算回归。model 报的问题按这两类分开列，回归里同类问题合并计数，真实使用的逐条列。
 """
 import argparse
 import json
@@ -66,7 +70,7 @@ def read_turns(path:Path)->list[dict]:
             if not cur or cur['q']:
                 cur = new_turn(r,when,{})
                 turns.append(cur)
-            cur['q'] = d.get('input_message','')
+            cur['q'] = d.get('input_message','')+(f" [图 {len(d['input_images'])} 张]" if d.get('input_images') else '')
         elif cur is None:
             continue
         elif kind == 'assistant_output':
@@ -92,11 +96,33 @@ def read_turns(path:Path)->list[dict]:
     return turns
 
 
+def strip_where(text:str)->str:
+    return (text or '').split('\n\n（网页附带')[0].strip()
+
+
+def session_source(turns:list[dict],questions:set)->str:
+    for t in turns:
+        if ((t['context'].get('client') or {}).get('tag')) == 'regression':
+            return 'regression'
+    if turns and strip_where(turns[0]['q']) in questions:
+        return 'regression'
+    return 'real'
+
+
+def load_questions(path:str|None)->set:
+    if not path:
+        return set()
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    return {c['q'].strip() for c in data.get('cases',[]) if isinstance(c.get('q'),str)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('folder')
     ap.add_argument('-o','--out')
     ap.add_argument('--since',help='只看这天及以后的对话，如 20261208')
+    ap.add_argument('--questions',help='回归题库 questions.json：没有标记的旧 trace 按第一问对题库认回归')
+    ap.add_argument('--only',choices=['real','regression'],help='只看真实使用或只看回归')
     args = ap.parse_args()
 
     files = sorted(Path(args.folder).glob('*.jsonl'))
@@ -107,13 +133,19 @@ def main():
     token_sum = [0,0,0]
     tool_stat = defaultdict(lambda:[0,0])
     reasons,ratings = Counter(),Counter()
-    issues = []
+    issues = {'real':[],'regression':Counter()}
+    sources = Counter()
+    questions = load_questions(args.questions)
 
     for f in files:
         turns = [t for t in read_turns(f) if t['q']]
         if not turns:
             continue
-        out += [f'## {f.stem}','','| 轮 | 问题 | 总耗时 | 首字 | 模型/工具 | token 入/出/缓存 | 工具序列 | 结束 | 页面 | 反馈 | 错误 |',
+        source = session_source(turns,questions)
+        if args.only and source != args.only:
+            continue
+        sources[source] += 1
+        out += [f"## {f.stem}（{'回归' if source == 'regression' else '真实'}）",'','| 轮 | 问题 | 总耗时 | 首字 | 模型/工具 | token 入/出/缓存 | 工具序列 | 结束 | 页面 | 反馈 | 错误 |',
                 '|---|---|---|---|---|---|---|---|---|---|---|']
         for t in turns:
             s = t['summary']
@@ -144,15 +176,19 @@ def main():
                 for i,n in enumerate(t['tokens']):
                     token_sum[i] += n
             tok = f'{tin}/{tout}/{tcache}' if (tin or tout) else '—'
-            q = t['q'].replace('|','｜').replace('\n',' ')[:60]
-            issues += [f"{f.stem} 第 {t['round']} 轮（{q[:40]}）— {item}" for item in t['issues']]
+            q = strip_where(t['q']).replace('|','｜').replace('\n',' ')[:60]
+            for item in t['issues']:
+                if source == 'regression':
+                    issues['regression'][f"{item.split(':')[0]} · {strip_where(t['q'])[:40]}"] += 1
+                else:
+                    issues['real'].append(f"{f.stem} 第 {t['round']} 轮（{q[:40]}）— {item}")
             seq = ' → '.join(f"{n}{'' if ok else '✗'}({ms/1000:.1f}s)" for n,ok,ms in t['tools'])
             page = (t['context'].get('client') or {}).get('page','')
             errs = '；'.join(t['errors'])[:160].replace('|','｜')
             out.append(f"| {t['round']} | {q} | {total_text} | {f'{first:.1f}s' if first else '—'} | {calls} | {tok} | {seq} | {reason} | {page} | {' '.join(t['feedback'])} | {errs} |")
         out.append('')
 
-    out += ['## 全局','']
+    out += ['## 全局','',f"- 对话：真实 {sources['real']} 场、回归 {sources['regression']} 场"]
     if totals:
         out.append(f'- 轮数 {len(totals)}；总耗时 P50 {pct(totals,.5):.1f}s、P95 {pct(totals,.95):.1f}s')
     if firsts:
@@ -166,8 +202,10 @@ def main():
     out += ['','| 工具 | 次数 | 失败 | 失败率 |','|---|---|---|---|']
     for name,(n,bad) in sorted(tool_stat.items(),key=lambda x:-x[1][0]):
         out.append(f'| {name} | {n} | {bad} | {bad/n:.0%} |')
-    out += ['','## 模型报告的问题（report_issue）','']
-    out += [f'- {item}' for item in issues] or ['- 没有']
+    out += ['','## 模型报告的问题（report_issue）','','### 真实使用','']
+    out += [f'- {item}' for item in issues['real']] or ['- 没有']
+    out += ['','### 回归（同类合并：类别 · 题目，次数）','']
+    out += [f'- {k} ×{v}' for k,v in issues['regression'].most_common()] or ['- 没有']
     text = '\n'.join(out)+'\n'
     # Windows 控制台默认不是 UTF-8，两条路都先换掉，否则中文一打印就崩
     sys.stdout.reconfigure(encoding='utf-8')

@@ -17,7 +17,7 @@
 | `POST` | `/api/sessions/{id}/messages` | 发一条用户消息，请求体 `{content}`。立刻返回，回复走事件流 | `202 {session_id, round}` |
 | `GET` | `/api/sessions/{id}/events` | 这场对话的事件流（SSE）。`?executor=1`：这条连接负责执行浏览器工具 | `text/event-stream` |
 | `PUT` | `/api/sessions/{id}/client_tools` | 整批换掉浏览器工具的声明，请求体 `{client_tools}` | `200 {session_id, client_tools}` |
-| `POST` | `/api/sessions/{id}/tool_results` | 执行端送回一次浏览器工具调用的结果，请求体 `{executor, tool_call_id, content, is_error}` | `200 {ok}` |
+| `POST` | `/api/sessions/{id}/tool_results` | 执行端送回一次浏览器工具调用的结果，请求体 `{executor, tool_call_id, content, is_error, images?}` | `200 {ok}` |
 | `GET` | `/api/health` | 存活检查：内存里的对话数、正在跑的对话数、进程内存 | `200` |
 | `GET` | `/` | 本机调试页 | HTML |
 

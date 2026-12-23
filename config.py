@@ -63,6 +63,8 @@ TOOL_TIMEOUT_SECONDS = 60
 # 交给浏览器执行的工具默认等多久（秒）。比服务端工具短：浏览器跳走、关掉时结果就回不来了，
 # 早点放弃好让模型换个做法；单个工具可以在声明时自己给 timeout（最多这个值的 4 倍）
 CLIENT_TOOL_TIMEOUT_SECONDS = 30
+# 等人作答的交互工具（如 ask_user_question）等待上限（秒）：人读题思考需要更长窗口
+USER_INTERACTION_TIMEOUT_SECONDS = int(os.getenv('USER_INTERACTION_TIMEOUT_SECONDS') or 600)
 
 # 一轮的时间软上限（秒）：超过后不再执行新的工具调用，让模型用已有信息收尾
 TURN_SOFT_SECONDS = int(os.getenv('TURN_SOFT_SECONDS') or 60)
@@ -83,6 +85,25 @@ def _engine_version()->str:
 ENGINE_VERSION = _engine_version()
 # 单条工具结果回给模型的最大字符数，超出部分截断并告诉模型原长
 TOOL_RESULT_MAX_CHARS = 20000
+
+# 会话级 token 与调用预算默认上限（环境变量未配时不限制；身份可在 agents.yaml 的 budget 下单独配置）
+def _opt_env_int(name:str)->int|None:
+    raw = (os.getenv(name) or '').strip()
+    if not raw:
+        return None
+    val = int(raw)
+    return val if val > 0 else None
+
+SESSION_BUDGET_SCOPE = (os.getenv('SESSION_BUDGET_SCOPE') or 'lifetime').strip().lower()
+SESSION_MAX_MODEL_CALLS = _opt_env_int('SESSION_MAX_MODEL_CALLS')
+SESSION_MAX_TOOL_CALLS = _opt_env_int('SESSION_MAX_TOOL_CALLS')
+SESSION_MAX_INPUT_TOKENS = _opt_env_int('SESSION_MAX_INPUT_TOKENS')
+SESSION_MAX_OUTPUT_TOKENS = _opt_env_int('SESSION_MAX_OUTPUT_TOKENS')
+SESSION_MAX_TOTAL_TOKENS = _opt_env_int('SESSION_MAX_TOTAL_TOKENS')
+
+# 上下文压缩默认阈值（0 表示不开启；身份可在 agents.yaml 的 compaction 下单独配置）
+COMPACTION_TOKEN_THRESHOLD = int(os.getenv('COMPACTION_TOKEN_THRESHOLD') or 0)
+COMPACTION_KEEP_RECENT_TURNS = int(os.getenv('COMPACTION_KEEP_RECENT_TURNS') or 2)
 
 
 # ---------- 身份 ----------

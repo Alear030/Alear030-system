@@ -43,7 +43,7 @@ class Tool:
     #    调用时参数整包传入 func(arguments=dict, runtime=ToolRuntime)，不展开
     # tool_scope_ok：受限对话（带访问范围的对话，见 Session.scope）能不能用。默认不能——
     # 一个工具没声明自己会守范围，就当它会越界；外部服务的工具由 mcp.json 的 scope_aware 决定
-    def tool_register(self,tool_name:str=None,tool_desc:str='',tool_prompt:str='',tool_enabled:bool=True,tool_autho:str='basic_tool',tool_parameters:dict=None,tool_scope_ok:bool=False):
+    def tool_register(self,tool_name:str=None,tool_desc:str='',tool_prompt:str='',tool_enabled:bool=True,tool_autho:str='basic_tool',tool_parameters:dict=None,tool_scope_ok:bool=False,tool_timeout:float|None=None):
         def add_tool(func):
             self.tool_list[tool_name] = {
                 'name':tool_name,
@@ -54,6 +54,7 @@ class Tool:
                 'enabled':tool_enabled,
                 'tool_autho':tool_autho,
                 'scope_ok':tool_scope_ok,
+                'timeout':tool_timeout,
                 'raw_arguments':tool_parameters is not None,
                 'wants_runtime':'runtime' in inspect.signature(func).parameters,
             }
@@ -191,13 +192,16 @@ class Tool:
         if not isinstance(tool_args,dict):
             return self._error_result(tcr,'invalid_tool_arguments','工具参数必须是 JSON object，请修正参数后重新调用。',emit)
 
+        runtime = ToolRuntime(session=session,agent=agent,tcr=tcr,emit=emit)
+        match_ctx = {'tool':tool_name,'tool_autho':entry['tool_autho']}
+
         # pre_toolUse 钩子：可以拦下这次调用，也可以改写参数；钩子自己出错按工具失败处理
         if hooks:
             try:
                 hook_results = await hooks.trigger(
                     hook_point='pre_toolUse',
-                    match_ctx={'tool':tool_name,'tool_autho':entry['tool_autho']},
-                    session=session,agent=agent,tool_name=tool_name,tool_args=dict(tool_args)
+                    match_ctx=match_ctx,
+                    session=session,agent=agent,tool_name=tool_name,tool_args=dict(tool_args),runtime=runtime,
                 )
             except Exception as ee:
                 return self._error_result(tcr,'tool_execution_error',f'pre_toolUse hook 执行失败：{type(ee).__name__}: {ee}。',emit)
@@ -211,7 +215,6 @@ class Tool:
         if emit:
             emit(content=tool_call_event(tcr))
 
-        runtime = ToolRuntime(session=session,agent=agent,tcr=tcr,emit=emit)
         tool_func = entry['function']
         if entry['raw_arguments']:
             call_kwargs = {'arguments':tool_args,'runtime':runtime}
@@ -230,13 +233,23 @@ class Tool:
             else:
                 running = asyncio.to_thread(tool_func,**call_kwargs)
             tool_call_return = await asyncio.wait_for(running,timeout=timeout)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as ee:
             tcr.tool_call_duration_ms = round((perf_counter()-tool_func_start)*1000,3)
-            return self._error_result(tcr,'tool_timeout',f'工具执行超过 {timeout} 秒没有返回，已放弃等待。',emit)
+            self._error_result(tcr,'tool_timeout',f'工具执行超过 {timeout} 秒没有返回，已放弃等待。',emit=None)
+            await self._apply_error_hooks(hooks,match_ctx,session,agent,tool_name,tool_args,tcr,ee)
+            self._cap_content(tcr)
+            if emit:
+                emit(content=tool_call_event(tcr))
+            return tcr
         except Exception as ee:
             # 失败也算耗时：工具跑了一半才炸，那段时间照样花掉了
             tcr.tool_call_duration_ms = round((perf_counter()-tool_func_start)*1000,3)
-            return self._error_result(tcr,'tool_execution_error',f'工具执行失败：{type(ee).__name__}: {ee}。请根据错误修正后重试。',emit)
+            self._error_result(tcr,'tool_execution_error',f'工具执行失败：{type(ee).__name__}: {ee}。请根据错误修正后重试。',emit=None)
+            await self._apply_error_hooks(hooks,match_ctx,session,agent,tool_name,tool_args,tcr,ee)
+            self._cap_content(tcr)
+            if emit:
+                emit(content=tool_call_event(tcr))
+            return tcr
         tool_func_duration_ms = round((perf_counter()-tool_func_start)*1000,3)
 
         # 工具自己返回 ToolCallResult 的（外部工具要表达「远端报错」时用）直接采用，补齐路由键；
@@ -256,15 +269,47 @@ class Tool:
             tcr.tool_call_state = 'success'
             tcr.tool_call_result = {'role':'tool','tool_call_id':tcr.tool_call_id,'content':content}
 
+        tcr.tool_call_duration_ms = tool_func_duration_ms
+        if tcr.tool_call_state == 'error':
+            await self._apply_error_hooks(hooks,match_ctx,session,agent,tool_name,tool_args,tcr,tcr.tool_call_error or None)
+        if hooks:
+            hook_results = await hooks.trigger(
+                hook_point='post_tool_call',
+                match_ctx=match_ctx,
+                session=session,agent=agent,tool_name=tool_name,tool_args=dict(tool_args),tcr=tcr,
+            )
+            for hr in hook_results:
+                if hr.modify_output is not None:
+                    tcr.tool_call_result['content'] = hr.modify_output
+                    break
+
         # 结果长度上限：告诉模型被截了多少，它可以自己决定换个更窄的查法
+        self._cap_content(tcr)
+        if emit:
+            emit(content=tool_call_event(tcr))
+        return tcr
+
+
+    def _cap_content(self,tcr:ToolCallResult):
         content = tcr.tool_call_result.get('content') or ''
         if len(content) > TOOL_RESULT_MAX_CHARS:
             tcr.tool_call_result['content'] = f'{content[:TOOL_RESULT_MAX_CHARS]}\n\n[结果超长已截断，原长 {len(content)} 字符]'
 
-        tcr.tool_call_duration_ms = tool_func_duration_ms
-        if emit:
-            emit(content=tool_call_event(tcr))
-        return tcr
+
+    # 工具出错/超时/返回错误时让 on_tool_error 钩子有机会把报错翻译成模型可自修正的提示；
+    # tcr.tool_call_state 和 tcr.tool_call_error 保持原样，trace 仍能查到真实错误
+    async def _apply_error_hooks(self,hooks,match_ctx:dict,session,agent,tool_name:str,tool_args:dict,tcr:ToolCallResult,error):
+        if not hooks:
+            return
+        hook_results = await hooks.trigger(
+            hook_point='on_tool_error',
+            match_ctx=match_ctx,
+            session=session,agent=agent,tool_name=tool_name,tool_args=dict(tool_args),tcr=tcr,error=error,
+        )
+        for hr in hook_results:
+            if hr.modify_output is not None:
+                tcr.tool_call_result['content'] = hr.modify_output
+                break
 
 
     # 失败回执统一构造：先落结构化再 dumps 同一个 dict，两处必然同源

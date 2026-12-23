@@ -3,7 +3,25 @@ import yaml
 from pathlib import Path
 from openai import AsyncOpenAI
 
-from config import MAX_TOOLCALLS,MODEL_LEVEL,MODEL_PARAMS,MODEL_SESSION_HEADER,MODEL_TIMEOUT_SECONDS,MODEL_MAX_RETRIES
+from config import (
+    COMPACTION_KEEP_RECENT_TURNS,
+    COMPACTION_TOKEN_THRESHOLD,
+    MAX_TOOLCALLS,
+    MODEL_LEVEL,
+    MODEL_MAX_RETRIES,
+    MODEL_PARAMS,
+    MODEL_SESSION_HEADER,
+    MODEL_TIMEOUT_SECONDS,
+    SESSION_BUDGET_SCOPE,
+    SESSION_MAX_INPUT_TOKENS,
+    SESSION_MAX_MODEL_CALLS,
+    SESSION_MAX_OUTPUT_TOKENS,
+    SESSION_MAX_TOOL_CALLS,
+    SESSION_MAX_TOTAL_TOKENS,
+)
+from policy import PolicyEngine,policies_from_config
+from session.budget import BudgetConfig
+from session.compaction import CompactionConfig
 
 
 # 一个身份的档案：是谁、用哪个模型、能碰哪些工具类别。
@@ -24,6 +42,32 @@ class Agent:
         # 工具授权与预算
         self.tool_autho:list[str] = [key for key,value in (agent_profile.get('agent_tool_autho') or {}).items() if value]
         self.max_toolcalls:int = int(agent_profile.get('max_toolcalls') or MAX_TOOLCALLS)
+
+        # 声明式权限策略（挂在 pre_toolUse 钩子上生效，不进 Loop）
+        raw_policies = agent_profile.get('policies')
+        self.policy_engine:PolicyEngine|None = PolicyEngine(policies_from_config(raw_policies)) if raw_policies else None
+
+        # 会话级 token / 调用预算：优先读身份配置，没写就落到环境变量默认值
+        raw_budget = agent_profile.get('budget')
+        if raw_budget is None:
+            raw_budget = {
+                'scope':SESSION_BUDGET_SCOPE,
+                'max_model_calls':SESSION_MAX_MODEL_CALLS,
+                'max_tool_calls':SESSION_MAX_TOOL_CALLS,
+                'max_input_tokens':SESSION_MAX_INPUT_TOKENS,
+                'max_output_tokens':SESSION_MAX_OUTPUT_TOKENS,
+                'max_total_tokens':SESSION_MAX_TOTAL_TOKENS,
+            }
+        self.budget_config:BudgetConfig|None = BudgetConfig.from_dict(raw_budget)
+
+        # 上下文压缩配置：与个人记忆完全解耦
+        raw_compaction = agent_profile.get('compaction')
+        if raw_compaction is None and COMPACTION_TOKEN_THRESHOLD > 0:
+            raw_compaction = {
+                'token_threshold':COMPACTION_TOKEN_THRESHOLD,
+                'keep_recent_turns':COMPACTION_KEEP_RECENT_TURNS,
+            }
+        self.compaction_config:CompactionConfig|None = CompactionConfig.from_dict(raw_compaction)
 
         # 模型：agent_ai 可以从外面传入（测试用假模型），不传就按档位建客户端
         model = MODEL_LEVEL[self.agent_level]

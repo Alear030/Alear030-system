@@ -5,6 +5,7 @@
 #   demo_tool         引擎自带的示例工具（当前时间、日期差），只用来验证循环，不给真实使用者
 #   mcp_tool          运行时从外部 MCP 服务接进来的工具（mcp_client/mcp.json）
 #   browser_tool      交给这场对话的浏览器执行的工具（浏览器声明，见 docs/BROWSER_TOOLS.md）
+#   interaction_tool  引擎自带、通过浏览器事件流向用户发起结构化交互的工具（如 ask_user_question）
 #   command_tool / file_write_tool / subagent_tool
 #                     命令行、文件写入、子代理。引擎里现在没有这几类工具；
 #                     写在这里是把「面向网页用户的身份不开」落成看得见的配置
@@ -23,7 +24,23 @@ agents:
       demo_tool: false
       mcp_tool: true
       browser_tool: true
+      interaction_tool: true
       command_tool: false
       file_write_tool: false
       subagent_tool: false
+    # 无记忆依赖的上下文压缩：活跃上下文超过阈值时折叠较早轮次为累计摘要，保留最近 2 轮原文
+    compaction:
+      token_threshold: 60000
+      keep_recent_turns: 2
+    # 可选：声明式权限策略（9 级优先级：具体工具 > 前缀通配 > 全局 × deny > ask_user > allow）
+    # policies:
+    #   - action: ask_user
+    #     pattern: "mcp__om__create_*"
+    #     reason: "即将创建外部工单"
+    # 可选：会话级 token 与调用预算（lifetime / forward_looking）
+    # budget:
+    #   scope: lifetime
+    #   max_model_calls: 40
+    #   max_tool_calls: 60
+    #   max_total_tokens: 200000
     agent_desc: "身份:网页助手 负责 在业务系统网页里和使用者对话"

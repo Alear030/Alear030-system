@@ -16,6 +16,7 @@ from starlette.routing import Route
 
 from config import WEB_CORS_ORIGINS,WEB_HEARTBEAT_SECONDS,WEB_SHARED_KEY
 from session.client_tools import ClientToolError,validate_specs
+from session.session_image import parse_images,save_images
 
 from .memory_core import process_memory
 
@@ -192,7 +193,18 @@ def create_app(system,shared_key:str|None=None)->Starlette:
         # 只有当前执行端送来的才算数：另一个标签页、或者被顶掉的旧执行端，结果都不收
         if body.get('executor') != session.client_tools.executor_id:
             return error(409,'not_executor','这个页面不是这场对话的执行端')
-        if not isinstance(tool_call_id,str) or not session.client_tools.resolve(tool_call_id,body.get('content',''),body.get('is_error',False)):
+        content,is_error,refs = body.get('content',''),body.get('is_error',False),[]
+        # 结果里的图只在确实有人等时才落盘。图有问题也要给模型一个回执，否则它会一直等到超时
+        if body.get('images') and not is_error and session.client_tools.is_pending(tool_call_id):
+            images,problem = parse_images(body['images'])
+            try:
+                refs = save_images(session.image_dir,session.round,images)
+            except OSError:
+                logger.exception('save_images_error session=%s',session.session_id)
+                problem = '图片没存下来'
+            if problem:
+                content,is_error = problem,True
+        if not isinstance(tool_call_id,str) or not session.client_tools.resolve(tool_call_id,content,is_error,images=refs):
             # 超时后才送到的结果：回填不了那次调用了，留在 trace 里排查「浏览器那头到底卡了多久」；
             # 确实是这场对话超时摘掉的调用，再记下来，下一次请求时告诉模型它其实执行了
             name = session.client_tools.expired.pop(tool_call_id,None) if isinstance(tool_call_id,str) else None
@@ -220,6 +232,8 @@ def create_app(system,shared_key:str|None=None)->Starlette:
             'busy':session.busy,
             'round':session.round,
             'last_seq':session.channel.seq,
+            'last_stop_reason':session.last_stop_reason,
+            'usage':session.budget.snapshot(),
             # 系统提示不往浏览器发
             'messages':[
                 {'round':r['round'],'source':r['source'],'time':r['time'],'message':r['message']}
@@ -238,6 +252,9 @@ def create_app(system,shared_key:str|None=None)->Starlette:
         if not isinstance(content,str) or not content.strip():
             return error(400,'empty_message','消息内容不能为空')
         client = _clean_client(body.get('client'))
+        images,problem = parse_images(body.get('images'))
+        if problem:
+            return error(400,'bad_image',problem)
         # 网页可以附上「使用者此刻在哪一页」：是这条消息的背景，原样附在消息后面给模型，引擎不解读
         if client.get('where'):
             content = f"{content}\n\n（网页附带：使用者此刻在{client['where']}）"
@@ -248,10 +265,17 @@ def create_app(system,shared_key:str|None=None)->Starlette:
         session.busy = True
         session.turn_client = client
         loop_round = session.round
+        # 图片先落盘，消息里只带引用（见 session/session_image.py）
+        try:
+            refs = save_images(session.image_dir,loop_round,images)
+        except OSError:
+            session.busy = False
+            logger.exception('save_images_error session=%s',session.session_id)
+            return error(500,'image_save_failed','图片没存下来，再发一次试试')
 
         async def run():
             try:
-                await system.loop.run_loop(session,content,source='user')
+                await system.loop.run_loop(session,content,source='user',images=refs or None)
             except Exception:
                 # run_loop 自己兜住了所有异常，这里是最后一道：无论如何不能让对话卡在「还在跑」
                 logger.exception('turn_task_error session=%s',session.session_id)

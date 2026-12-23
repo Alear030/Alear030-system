@@ -78,7 +78,7 @@ class ClientTools:
             name:{
                 'name':name,'description':spec['description'],'parameters':spec['parameters'],'prompt':'',
                 'enabled':True,'tool_autho':'browser_tool','raw_arguments':True,'wants_runtime':True,
-                'timeout':spec['timeout'],'function':self._forward,
+                'timeout':spec['timeout'],'function':self.forward,
             }
             for name,spec in self.specs.items()
         }
@@ -96,7 +96,7 @@ class ClientTools:
             self._executor_ready.clear()
 
 
-    async def _forward(self,arguments:dict,runtime=None):
+    async def forward(self,arguments:dict,runtime=None):
         from tool import ToolCallResult
 
         tcr = runtime.tcr
@@ -115,7 +115,7 @@ class ClientTools:
         self.pending[tcr.tool_call_id] = (future,call)
         try:
             self.session.emit('ClientToolCall',{**call,'executor':self.executor_id})
-            content,is_error = await future
+            content,is_error,images = await future
         finally:
             # 超时、被取消、正常返回都要摘掉：之后再送来的结果不再回填这次调用
             self.pending.pop(tcr.tool_call_id,None)
@@ -129,18 +129,28 @@ class ClientTools:
             error = {'error':'client_tool_error','message':content}
             return ToolCallResult(tool_call_result={'role':'tool','content':json.dumps(error,ensure_ascii=False)},
                                   tool_call_state='error',tool_call_error=error)
+        # 结果带图（比如页面截图）：文字照常是工具结果，图的引用挂在旁边，发给模型时才换成图（见 session_image.py）
+        if images:
+            return ToolCallResult(tool_call_result={'role':'tool','content':content,'images':images},tool_call_state='success')
         return content
 
+    _forward = forward
 
-    def resolve(self,tool_call_id:str,content,is_error:bool=False)->bool:
+
+    def resolve(self,tool_call_id:str,content,is_error:bool=False,images:list[str]|None=None)->bool:
         """浏览器送回结果。只认这场对话里确实在等的调用，其余丢弃。"""
         future,_ = self.pending.get(tool_call_id,(None,None))
         if not future or future.done():
             return False
         if not isinstance(content,str):
             content = json.dumps(content,ensure_ascii=False)
-        future.set_result((content,bool(is_error)))
+        future.set_result((content,bool(is_error),images or []))
         return True
+
+
+    def is_pending(self,tool_call_id)->bool:
+        future,_ = self.pending.get(tool_call_id,(None,None)) if isinstance(tool_call_id,str) else (None,None)
+        return bool(future) and not future.done()
 
 
     # 还在等结果的调用。新执行端接手时（换了标签页、页面刷新）从这里拿，接着执行

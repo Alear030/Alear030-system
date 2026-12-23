@@ -27,17 +27,17 @@ USAGE = {'prompt_tokens':10,'completion_tokens':5,'total_tokens':15}
 
 
 # 一次纯文字回复：思考和正文都切成小片发，验证循环会把它们拼回来
-def text_reply(content:str,reasoning:str='')->list:
+def text_reply(content:str,reasoning:str='',usage:dict|None=None)->list:
     chunks = [_chunk(_delta(reasoning_content=piece)) for piece in _pieces(reasoning)]
     chunks += [_chunk(_delta(content=piece)) for piece in _pieces(content)]
     chunks.append(_chunk(_delta(),finish_reason='stop'))
-    chunks.append(_chunk(usage=USAGE))
+    chunks.append(_chunk(usage=USAGE if usage is None else usage))
     return chunks
 
 
 # 一次带工具调用的回复。calls: [(调用编号, 工具名, 参数 dict 或原始字符串)]
 # 参数 JSON 切成小片、多个调用交错着发——真实接口就是这么到的
-def tool_reply(calls:list,reasoning:str='',content:str='')->list:
+def tool_reply(calls:list,reasoning:str='',content:str='',usage:dict|None=None)->list:
     chunks = [_chunk(_delta(reasoning_content=piece)) for piece in _pieces(reasoning)]
     chunks += [_chunk(_delta(content=piece)) for piece in _pieces(content)]
 
@@ -54,7 +54,7 @@ def tool_reply(calls:list,reasoning:str='',content:str='')->list:
                 chunks.append(_chunk(_delta(tool_calls=[SimpleNamespace(index=index,id=None,function=SimpleNamespace(name=None,arguments=pieces[round_index]))])))
 
     chunks.append(_chunk(_delta(),finish_reason='tool_calls'))
-    chunks.append(_chunk(usage=USAGE))
+    chunks.append(_chunk(usage=USAGE if usage is None else usage))
     return chunks
 
 

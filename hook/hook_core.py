@@ -14,6 +14,7 @@ class HookResult:
     block:bool = False                # 拦下后续动作（pre_toolUse 上就是不执行这次工具调用）
     block_reason:str = ''             # 拦下的原因，会写进回给模型的失败回执
     modify_input:dict|None = None     # 非空时用它改写工具入参
+    modify_output:str|None = None     # 非空时用它替换工具回给模型的结果文本（post_tool_call / on_tool_error）
 
 
 @dataclass
@@ -28,7 +29,10 @@ class HookDef:
 # 钩子点（循环和对话容器在这些时机通知）：
 #   before_session  一场对话建好之后            kwargs: session
 #   before_loop     一轮开始、调模型之前        kwargs: session, source, message
-#   pre_toolUse     每次工具执行之前            kwargs: session, agent, tool_name, tool_args
+#   pre_toolUse     每次工具执行之前            kwargs: session, agent, tool_name, tool_args, runtime
+#   post_tool_call  每次工具执行完成之后        kwargs: session, agent, tool_name, tool_args, tcr
+#   on_tool_error   工具出错/超时/返回错误时    kwargs: session, agent, tool_name, tool_args, tcr, error
+#   on_compaction   上下文压缩完成后            kwargs: session, compacted_count, kept_count, summary, before_tokens, after_tokens
 #   after_loop      一轮结束（成败都触发）      kwargs: session
 #   after_session   一场对话从内存里放掉之前    kwargs: session
 # 钩子是进程级注册的，运行时不存任何一场对话的东西：哪场对话触发的，看传进来的 session
