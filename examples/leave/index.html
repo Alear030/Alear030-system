@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请假系统</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#222;background:#f5f5f5}
+button,select,textarea{font:inherit}button{cursor:pointer;border:1px solid #ccc;background:#fff;border-radius:6px;padding:4px 14px}button.main{background:#c00;border-color:#c00;color:#fff}
+header{background:#fff;border-bottom:1px solid #e8e8e8;padding:12px 24px;display:flex;gap:16px;align-items:center}header b{flex:1;font-size:16px}
+.page{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;padding:20px 24px;align-items:start}.card{background:#fff;border-radius:10px;padding:20px}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:560px}td,th{padding:10px 8px;border-bottom:1px solid #eee;text-align:left}tbody tr{cursor:pointer}tr.on{background:#fff0f0}
+#detail{margin-top:20px}#detail textarea{width:100%;border:1px solid #ccc;border-radius:6px;padding:8px;margin:8px 0}.tip{color:#c00;min-height:24px}
+#log{height:52vh;overflow:auto;white-space:pre-wrap}.me{background:#f3f3f3;border-radius:8px;padding:6px 10px;margin:10px 0}.step{color:#888;font-size:12.5px}
+#ask{display:flex;gap:8px;margin-top:12px}#ask textarea{flex:1;border:1px solid #ccc;border-radius:6px;padding:6px 10px;resize:none}
+@media(max-width:900px){.page{grid-template-columns:minmax(0,1fr);padding:12px}}
+</style>
+</head>
+<body>
+<header><b>请假系统</b><label>登录为 <select id="who"><option value="shen">沈言（主管）</option><option value="lin">林悦（员工）</option><option value="zhou">周行（员工）</option></select></label></header>
+<div class="page">
+  <div class="card"><div class="scroll"><table><thead><tr><th>单号</th><th>申请人</th><th>假别</th><th>日期</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table></div><div id="detail"></div></div>
+  <div class="card"><b>助手</b><div id="log"></div><form id="ask"><textarea rows="2" aria-label="问助手" placeholder="例如：有哪些单子等我审批？"></textarea><button class="main">发送</button></form></div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s)
+const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls || '', textContent: text ?? '' })
+const api = async (path, body) => {
+  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
+  const data = await r.json()
+  if (!r.ok) throw Error(data.message || r.status)
+  return data
+}
+
+// ---------- 业务页面 ----------
+let state = { rows: [], me: null, open: null }
+async function load() { Object.assign(state, await api('/api/requests')); draw() }
+function draw() {
+  $('#rows').replaceChildren(...state.rows.map((r) => {
+    const tr = el('tr', r.id === state.open ? 'on' : '')
+    tr.append(...[r.id, r.user, r.type, `${r.from} 至 ${r.to}`, r.status].map((x) => el('td', '', x)))
+    tr.onclick = () => open(r.id)
+    return tr
+  }))
+}
+function open(id) {
+  const r = state.rows.find((x) => x.id === id)
+  if (!r) throw Error(`列表里没有单号 ${id}`)
+  state.open = id; draw()
+  const box = $('#detail')
+  box.replaceChildren(el('b', '', `${r.id} ${r.user}的${r.type}`), el('div', '', `事由：${r.why}`), ...(r.reason ? [el('div', '', `退回原因：${r.reason}`)] : []))
+  if (r.status !== '待审批' || state.me.role !== '主管') return r
+  const reason = Object.assign(el('textarea'), { id: 'reason', rows: 2, placeholder: '退回时填写，5 到 100 个字' })
+  const tip = el('div', 'tip'), yes = el('button', '', '通过'), no = el('button', 'main', '退回')
+  const go = (ok) => api(`/api/requests/${id}/decide`, { ok, reason: reason.value }).then(load).then(() => open(id)).catch((e) => (tip.textContent = e.message))
+  yes.onclick = () => go(true); no.onclick = () => go(false)
+  box.append(reason, tip, yes, ' ', no)
+  return r
+}
+
+// ---------- 页面工具：声明给模型看，执行在这里 ----------
+const PAGE_TOOLS = [
+  { name: 'open_request', description: '在网页上打开一张请假单，使用者能看到详情。', timeout: 10, parameters: { type: 'object', properties: { id: { type: 'integer', description: '单号' } }, required: ['id'] } },
+  { name: 'fill_reason', description: '打开一张待审批的单子，把退回原因填进输入框。只填写，不提交。', timeout: 10, parameters: { type: 'object', properties: { id: { type: 'integer', description: '单号' }, reason: { type: 'string', description: '5 到 100 个字' } }, required: ['id', 'reason'] } },
+]
+const RUN = {
+  open_request: ({ id }) => ({ opened: open(id) }),
+  fill_reason: ({ id, reason }) => {
+    open(id)
+    if (!$('#reason')) throw Error('这张单子现在不能审批，没有退回原因输入框')
+    $('#reason').value = reason
+    return { filled: $('#reason').value, submitted: false }
+  },
+}
+
+// ---------- 和内核对话 ----------
+let sid, source, me, done, streams
+async function connect() {
+  source?.close(); done = new Set(); streams = new Map(); $('#log').replaceChildren()
+  sid = (await api('/api/agent/sessions', { client_tools: PAGE_TOOLS })).session_id
+  source = new EventSource(`/api/agent/sessions/${sid}/events?executor=1`)
+  const on = (name, fn) => source.addEventListener(name, (e) => fn(JSON.parse(e.data)))
+  const ready = new Promise((r) => on('StreamReady', (d) => { me = d.executor; d.pending_client_calls.forEach(execute); r() }))
+  on('ClientToolCall', (e) => e.content.executor === me && execute(e.content))
+  on('AssistantToolCallUpdate', ({ content: c }) => ['success', 'error'].includes(c.tool_call_state) && $('#log').append(el('div', 'step', `${c.tool_call_state === 'success' ? '✓' : '✗'} ${c.tool_call_name.split('__').at(-1)}`)))
+  on('AssistantContent', (e) => {
+    if (!streams.has(e.stream_id)) { const box = el('div'); streams.set(e.stream_id, box); $('#log').append(box) }
+    streams.get(e.stream_id).textContent += e.content.message_delta
+    $('#log').scrollTop = 1e9
+  })
+  on('SystemError', (e) => $('#log').append(el('div', 'tip', e.content.message)))
+  on('LoopEnd', () => ($('#ask button').disabled = false))
+  await ready
+}
+// 同一次调用只执行一次：断线重连后内核会把没回结果的调用再发来
+async function execute(call) {
+  if (done.has(call.tool_call_id)) return
+  done.add(call.tool_call_id)
+  let content, is_error = false
+  try { content = RUN[call.tool_call_name](call.arguments) } catch (e) { content = e.message; is_error = true }
+  await api(`/api/agent/sessions/${sid}/tool_results`, { executor: me, tool_call_id: call.tool_call_id, content, is_error }).catch(console.warn)
+}
+$('#ask').onsubmit = async (e) => {
+  e.preventDefault()
+  const input = $('#ask textarea'), text = input.value.trim()
+  if (!text) return
+  $('#log').append(el('div', 'me', text)); input.value = ''; $('#ask button').disabled = true
+  await api(`/api/agent/sessions/${sid}/messages`, { content: text }).catch((err) => { $('#log').append(el('div', 'tip', err.message)); $('#ask button').disabled = false })
+}
+$('#ask textarea').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#ask').requestSubmit() } }
+
+async function enter() { await api('/api/login', { user: $('#who').value }); state.open = null; $('#detail').replaceChildren(); await load(); await connect() }
+$('#who').onchange = enter
+enter()
+</script>
+</body>
+</html>

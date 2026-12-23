@@ -45,6 +45,8 @@ cp .env.example .env                            # 填 MODEL_BASE、MODEL_NAME、
 
 ## 接一个业务系统
 
+先看能跑的例子：[examples/leave](examples/leave)，给一个虚构的请假系统接上助手，含登录人权限和回归题。
+
 1. **业务能力做成 MCP 服务**，写进 `mcp_client/mcp.json`（模板 `mcp.json.example`）。见 [docs/MCP.md](docs/MCP.md)。
 2. **页面能做的操作由浏览器声明**，开对话时随 `client_tools` 带上。见 [docs/BROWSER_TOOLS.md](docs/BROWSER_TOOLS.md)。
 3. **写助手说明、开工具类别**：`prompt/prompts/` 和 `agent/agents.yaml`。
@@ -66,6 +68,7 @@ mcp_client/      连接外部 MCP 服务
 eval/trace/      运行记录
 web/             HTTP 接口、事件流、调试页
 tests/           测试，用假的模型流
+examples/leave/  完整接入示例
 deploy/          对外部署时要注意的事、运行记录汇总脚本
 ```
 
@@ -85,6 +88,7 @@ deploy/          对外部署时要注意的事、运行记录汇总脚本
 |---|---|
 | `v0.1` | 循环、对话、工具、MCP、页面工具、访问范围、运行记录 |
 | `v0.2` | 增加：图片输入和页面截图、提问卡、长对话压缩、权限策略、会话预算、三个新钩子 |
+| `v0.2.1` | 内核代码与 v0.2 相同，增加接入示例 `examples/leave` |
 
 内核按目录原地运行，不发布成安装包。接入方用 Git 子模块固定在某个标签上。
 
